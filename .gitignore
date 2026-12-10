@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+# Never commit Plex databases, backups or WAL files
+*.db
+*.db-wal
+*.db-shm
+*.db.backup-*
+*.json.tmp
