@@ -140,6 +140,57 @@ check("I15 season on its own rejected", st == 400 and added(201) == ORIG[201] - 
 check("I16 photo untouched by direct apply_shift (SQL guard)",
       app.apply_shift(plex_sqlite, db, [400], DAY)["rows_changed"] == 0 and added(400) == ORIG[400])
 
+# --- Set to current date, and its exact undo ---------------------------------------
+import time
+TREE = (200, 201, 202, 203, 204)
+with sqlite3.connect(db) as cc:
+    cc.execute("UPDATE metadata_items SET added_at=NULL WHERE id=202")  # NULL must survive undo
+start = {i: added(i) for i in TREE}
+others = {i: added(i) for i in ORIG if i not in TREE}
+st, r = req("POST", "/api/apply", {"item_ids": [200], "direction": "restore", "confirmed_stopped": True})
+check("N1 restore refused when there is nothing to restore", st == 409, r)
+st, p = req("POST", "/api/preview", {"item_ids": [200], "direction": "now"})
+check("N2 preview shows the current date", abs(p["items"][0]["new_added_at"] - time.time()) < 5, p)
+t = int(time.time())
+st, r = req("POST", "/api/apply", {"item_ids": [200], "direction": "now", "confirmed_stopped": True})
+vals = {added(i) for i in TREE}
+check("N3 show and everything inside get one current date, verified",
+      st == 200 and r["verified"] is True and r["rows_changed"] == 5 and len(vals) == 1 and 0 <= vals.pop() - t < 10, r)
+check("N4 nothing else touched", all(added(i) == v for i, v in others.items()))
+st, stat = req("GET", "/api/status")
+check("N5 per-row dates stay out of API replies", "originals" not in r and "originals" not in stat["last_op"])
+state.last_op = app.load_last_op()  # as after an app restart
+st, p = req("POST", "/api/preview", {"item_ids": [200], "direction": "restore"})
+check("N6 undo preview shows the original date", p["items"][0]["new_added_at"] == start[200], p)
+# A failed write must keep the previous undo info usable.
+real_set = app.apply_set_date
+def boom(*a): raise RuntimeError("simulated")
+app.apply_set_date = boom
+st, r = req("POST", "/api/apply", {"item_ids": [301], "direction": "now", "confirmed_stopped": True})
+app.apply_set_date = real_set
+check("N7 failed write: nothing changed, earlier undo info kept",
+      st == 500 and "confirms nothing was changed" in r["error"] and app.load_last_op()["item_ids"] == [200], r)
+st, r = req("POST", "/api/apply", {"item_ids": [200], "direction": "restore", "confirmed_stopped": True})
+check("N8 undo restores every row exactly, including NULL",
+      st == 200 and r["verified"] is True and {i: added(i) for i in TREE} == start, r)
+check("N9 nothing left to undo afterwards", state.last_op is None and not app.LAST_OP_PATH.exists())
+# Rows changed by something else since must not be overwritten by undo.
+req("POST", "/api/apply", {"item_ids": [301], "direction": "now", "confirmed_stopped": True})
+with sqlite3.connect(db) as cc:
+    cc.execute("UPDATE metadata_items SET added_at=12345 WHERE id=302")
+st, r = req("POST", "/api/apply", {"item_ids": [301], "direction": "restore", "confirmed_stopped": True})
+check("N10 undo skips rows changed since, reports it, keeps the saved dates",
+      added(302) == 12345 and added(303) == ORIG[303] and r["verified"] is False and app.load_last_op() is not None, r)
+many = {i: (None if i % 7 == 0 else i) for i in range(1, 3001)}
+big = work / "big.db"
+with sqlite3.connect(big) as cc:
+    cc.execute("CREATE TABLE metadata_items (id INTEGER PRIMARY KEY, added_at INTEGER)")
+    cc.executemany("INSERT INTO metadata_items VALUES (?, 99)", [(i,) for i in many])
+app.apply_restore(plex_sqlite, big, many, 99)
+with sqlite3.connect(big) as cc:
+    check("N11 large undo (3,000 rows) restores exactly", dict(cc.execute("SELECT id, added_at FROM metadata_items")) == many)
+st, r = req("POST", "/api/apply", {"item_ids": [100], "shift_days": 1, "confirmed_stopped": True})
+
 # --- Undo record ---------------------------------------------------------------
 saved = json.loads(app.LAST_OP_PATH.read_text())
 check("I17 undo record uses item_ids", saved["item_ids"] == [100] and saved["item_count"] == 1, saved)

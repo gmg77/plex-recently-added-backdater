@@ -76,10 +76,14 @@ ssh -L 8765:127.0.0.1:8765 you@your-server
 
   Each item moves relative to its own date, so the order within your
   selection is kept.
+- **Sets to the current date**, if you want the opposite: the item and everything
+  beneath it get the current date and time, so it counts as just added.
 - **Reviews** before writing. The review screen shows each item's old and new
   date, and how many seasons, episodes or tracks move with it.
 - **Undo:** the last change can be reversed, even after a restart. The details
-  are kept in `~/.plex_backdater/last_op.json`.
+  are kept in `~/.plex_backdater/last_op.json`. For "Set to current date" that
+  file holds every original date, so Undo puts back exactly what was there. Only
+  the most recent change can be undone.
 
 ### Safety
 
@@ -121,6 +125,7 @@ and use a stock `sqlite3` command-line binary as a stand-in for `Plex SQLite`:
 ```sh
 python3 tests/test_safety.py [path/to/sqlite3]
 python3 tests/test_libraries_and_platforms.py [path/to/sqlite3]
+python3 tests/test_data_safety.py [path/to/sqlite3]
 ```
 
 The tests were run on Windows. The Linux and macOS code paths (process

@@ -50,6 +50,7 @@ import shutil
 import sqlite3
 import subprocess
 import threading
+import time
 from urllib.parse import parse_qs, urlparse
 import webbrowser
 
@@ -107,8 +108,25 @@ def load_last_op() -> dict | None:
     required = ("db_path", "item_ids", "shift_days", "direction", "applied_at")
     if any(k not in data for k in required):
         return None
+    # "now" erased the old dates, so it can only be undone with the saved ones.
+    if data["direction"] == "now" and not (data.get("originals") and data.get("set_to")):
+        return None
     data.setdefault("item_count", len(data["item_ids"]))
     return data
+
+
+def public_op(record: dict | None) -> dict | None:
+    """The saved change without its per-row dates, which can be very large."""
+    if record is None:
+        return None
+    return {k: v for k, v in record.items() if k != "originals"}
+
+
+def clear_last_op() -> None:
+    try:
+        LAST_OP_PATH.unlink()
+    except FileNotFoundError:
+        pass
 
 
 def save_last_op(record: dict) -> None:
@@ -438,6 +456,8 @@ def format_date(ts) -> str:
     """Converts a Plex epoch timestamp to text, tolerating NULL/garbage values."""
     if ts is None:
         return "unknown"
+    if isinstance(ts, str):
+        return ts  # stored as text by an old Plex version or another tool
     try:
         return datetime.fromtimestamp(int(ts)).strftime("%Y-%m-%d %H:%M:%S")
     except (ValueError, OSError, OverflowError, TypeError):
@@ -486,16 +506,19 @@ def _item_query_parts(conn: sqlite3.Connection) -> dict:
     #   a track was re-added, and must not pull the album up the list.)
     # - TV shows: the latest added_at of the show, its seasons or episodes, so
     #   an old show that just got a new episode counts as recently added.
+    # Dates that are not whole numbers (text) are skipped: they compare as
+    # larger than any number, and cannot be ranked against real ones.
+    own_sql = "CASE WHEN typeof(items.added_at) = 'integer' THEN items.added_at ELSE 0 END"
     live_c = " AND c.deleted_at IS NULL" if has_deleted else ""
     live_g = " AND g.deleted_at IS NULL" if has_deleted else ""
     newest_sql = f"""CASE WHEN items.metadata_type = 2 THEN MAX(
-        IFNULL(items.added_at, 0),
+        {own_sql},
         IFNULL((SELECT MAX(c.added_at) FROM metadata_items AS c
-                WHERE c.parent_id = items.id{live_c}), 0),
+                WHERE c.parent_id = items.id AND typeof(c.added_at) = 'integer'{live_c}), 0),
         IFNULL((SELECT MAX(g.added_at) FROM metadata_items AS c
                 JOIN metadata_items AS g ON g.parent_id = c.id
-                WHERE c.parent_id = items.id{live_c}{live_g}), 0)
-    ) ELSE IFNULL(items.added_at, 0) END"""
+                WHERE c.parent_id = items.id AND typeof(g.added_at) = 'integer'{live_c}{live_g}), 0)
+    ) ELSE {own_sql} END"""
     return {
         "where": where,
         "lib_select": lib_select,
@@ -527,14 +550,14 @@ def _item_row_to_dict(row) -> dict:
     else:
         details = str(year) if year else ""
     newest = int(newest) if newest else None
-    added = int(added_at) if added_at is not None else None
+    added = added_at if isinstance(added_at, int) else None
     return {
         "id": int(item_id),
         "type": kind,
         "title": title or f"(Untitled {kind})",
         "details": details,
         "added_at": added,
-        "added_at_fmt": format_date(added),
+        "added_at_fmt": format_date(added_at),
         # Only reported when something inside is newer than the item itself.
         "newest_added_at": newest if (newest and (added is None or newest > added)) else None,
         "newest_added_at_fmt": format_date(newest) if (newest and (added is None or newest > added)) else None,
@@ -646,6 +669,27 @@ def count_descendants(db_path: Path, item_ids: list[int]) -> dict:
     return {"total": sum(by_type.values()), "by_type": by_type}
 
 
+def unsupported_dates_error(db_path: Path, item_ids: list[int]) -> str | None:
+    """
+    Explains why the items cannot be changed if they, or anything inside them,
+    have a date not stored as a whole number. Arithmetic on a text date like
+    '2021-03-14' silently yields nonsense, so those are never touched.
+    """
+    if not item_ids:
+        return None
+    with closing(_connect_readonly(db_path)) as conn:
+        count = conn.execute(
+            f"{_tree_cte(item_ids)} SELECT COUNT(*) FROM metadata_items WHERE id IN "
+            "(SELECT id FROM tree) AND typeof(added_at) NOT IN ('integer', 'null');"
+        ).fetchone()[0]
+    if not count:
+        return None
+    return (
+        f"{count} date(s) in this selection are stored in a format this app cannot safely "
+        "change (text instead of a number, as in old Plex databases). Nothing was changed."
+    )
+
+
 def create_db_backup(db_path: Path) -> dict:
     """Creates a timestamped backup copy of the Plex database alongside the original."""
     if not db_path.exists():
@@ -654,21 +698,26 @@ def create_db_backup(db_path: Path) -> dict:
     backup_name = f"{db_path.name}.backup-{timestamp}"
     backup_path = db_path.parent / backup_name
     counter = 1
-    while backup_path.exists():
+    # Written under a temporary name, so an interrupted copy can never be
+    # mistaken for a usable backup.
+    partial_path = db_path.parent / f"{backup_name}.partial"
+    while backup_path.exists() or partial_path.exists():
         backup_name = f"{db_path.name}.backup-{timestamp}-{counter}"
         backup_path = db_path.parent / backup_name
+        partial_path = db_path.parent / f"{backup_name}.partial"
         counter += 1
     # Use SQLite's online backup API rather than a raw file copy: it reads
     # through any -wal file, so the backup reflects all committed data and is
     # internally consistent even if the WAL has not been checkpointed.
     try:
         with closing(_connect_readonly(db_path)) as src, closing(
-            sqlite3.connect(str(backup_path))
+            sqlite3.connect(str(partial_path))
         ) as dst:
             src.backup(dst)
+        os.replace(partial_path, backup_path)
     except BaseException:
         try:
-            backup_path.unlink()
+            partial_path.unlink()
         except OSError:
             pass
         raise
@@ -676,9 +725,55 @@ def create_db_backup(db_path: Path) -> dict:
     return {
         "filename": backup_name,
         "backup_path": str(backup_path),
+        "db_path": str(db_path),
         "size_bytes": stat.st_size,
         "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
+
+
+def _tree_cte(item_ids: list[int]) -> str:
+    """SQL for the given movies, shows and albums plus every row beneath them."""
+    id_list = ",".join(str(int(i)) for i in item_ids)
+    return f"""WITH RECURSIVE tree(id) AS (
+    SELECT id FROM metadata_items
+    WHERE id IN ({id_list}) AND metadata_type IN {TOP_LEVEL_TYPES_SQL}
+    UNION
+    SELECT m.id FROM metadata_items AS m JOIN tree AS t ON m.parent_id = t.id
+)"""
+
+
+def _run_update(plex_sqlite: Path, db_path: Path, update_sql: str) -> dict:
+    """
+    Runs SQL ending in one UPDATE through Plex SQLite, in one transaction.
+    Returns {"rows_changed": int (-1 if unknown), "warning": str | None}.
+    """
+    sql = f".bail on\nBEGIN;\n{update_sql.strip()}\nSELECT changes();\nCOMMIT;\n"
+    cmd = [str(plex_sqlite), str(db_path)]
+    result = subprocess.run(
+        cmd,
+        input=sql,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        start_new_session=True,  # Ctrl+C in the terminal must not reach it (Unix)
+    )
+    # '.bail on' makes Plex SQLite exit non-zero on the first error, before
+    # COMMIT, so the exit code (not the presence of stderr text) decides
+    # success. Stderr on a zero exit is passed back as a warning.
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"Plex SQLite failed (exit {result.returncode}): "
+            f"{result.stderr.strip() or result.stdout.strip()}"
+        )
+    lines = [ln.strip() for ln in result.stdout.strip().splitlines() if ln.strip()]
+    try:
+        rows_changed = int(lines[-1])
+    except (ValueError, IndexError):
+        rows_changed = -1
+    return {"rows_changed": rows_changed, "warning": result.stderr.strip() or None}
 
 
 def apply_shift(
@@ -706,48 +801,71 @@ def apply_shift(
 
     op = "-" if shift_int > 0 else "+"
     amount = abs(shift_int)
-    id_list = ",".join(str(i) for i in clean_ids)
 
-    sql = f"""
-.bail on
-BEGIN;
-WITH RECURSIVE tree(id) AS (
-    SELECT id FROM metadata_items
-    WHERE id IN ({id_list}) AND metadata_type IN {TOP_LEVEL_TYPES_SQL}
-    UNION
-    SELECT m.id FROM metadata_items AS m JOIN tree AS t ON m.parent_id = t.id
-)
+    return _run_update(plex_sqlite, db_path, f"""
+{_tree_cte(clean_ids)}
 UPDATE metadata_items
 SET added_at = added_at {op} {amount}
-WHERE id IN (SELECT id FROM tree) AND added_at IS NOT NULL;
-SELECT changes();
-COMMIT;
-"""
-    cmd = [str(plex_sqlite), str(db_path)]
-    result = subprocess.run(
-        cmd,
-        input=sql,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=120,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    # '.bail on' makes Plex SQLite exit non-zero on the first error, before
-    # COMMIT, so the exit code (not the presence of stderr text) decides
-    # success. Stderr on a zero exit is passed back as a warning.
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"Plex SQLite failed (exit {result.returncode}): "
-            f"{result.stderr.strip() or result.stdout.strip()}"
+WHERE id IN (SELECT id FROM tree) AND typeof(added_at) = 'integer';
+""")
+
+
+def read_tree_dates(db_path: Path, item_ids: list[int]) -> dict[int, int | None]:
+    """added_at of the given items and every row beneath them, by row ID."""
+    if not item_ids:
+        return {}
+    with closing(_connect_readonly(db_path)) as conn:
+        return dict(
+            conn.execute(
+                f"{_tree_cte(item_ids)} SELECT id, added_at FROM metadata_items "
+                "WHERE id IN (SELECT id FROM tree);"
+            ).fetchall()
         )
-    lines = [ln.strip() for ln in result.stdout.strip().splitlines() if ln.strip()]
-    try:
-        rows_changed = int(lines[-1])
-    except (ValueError, IndexError):
-        rows_changed = -1
-    return {"rows_changed": rows_changed, "warning": result.stderr.strip() or None}
+
+
+def apply_set_date(plex_sqlite: Path, db_path: Path, item_ids: list[int], timestamp: int) -> dict:
+    """Gives each item, and every row beneath it, the same added_at."""
+    return _run_update(plex_sqlite, db_path, f"""
+{_tree_cte(item_ids)}
+UPDATE metadata_items SET added_at = {int(timestamp)}
+WHERE id IN (SELECT id FROM tree);
+""")
+
+
+def apply_restore(plex_sqlite: Path, db_path: Path, originals: dict[int, int | None], set_to: int) -> dict:
+    """
+    Undoes apply_set_date: puts back each row's saved date. Rows whose date is
+    no longer the one we set were changed by something else and are left alone.
+    """
+    pairs = [
+        f"({int(i)},{'NULL' if ts is None else int(ts)})" for i, ts in originals.items()
+    ]
+    inserts = "\n".join(
+        f"INSERT INTO temp.saved_dates VALUES {','.join(pairs[n:n + 400])};"
+        for n in range(0, len(pairs), 400)
+    )
+    return _run_update(plex_sqlite, db_path, f"""
+CREATE TEMP TABLE saved_dates (id INTEGER PRIMARY KEY, added_at INTEGER);
+{inserts}
+UPDATE metadata_items
+SET added_at = (SELECT d.added_at FROM temp.saved_dates AS d WHERE d.id = metadata_items.id)
+WHERE id IN (SELECT id FROM temp.saved_dates) AND added_at = {int(set_to)};
+""")
+
+
+def verify_dates(db_path: Path, item_ids: list[int], before: dict, wanted: dict) -> dict:
+    """Like verify_shift, but checks every row against an exact expected date."""
+    after = read_tree_dates(db_path, item_ids)
+    ids = [i for i in wanted if i in before]
+    shifted = sum(1 for i in ids if i in after and after[i] == wanted[i])
+    unchanged = sum(1 for i in ids if after.get(i) == before[i] and before[i] != wanted[i])
+    return {
+        "expected": len(ids),
+        "shifted": shifted,
+        "unchanged": unchanged,
+        "other": len(ids) - shifted - unchanged,
+        "ok": shifted == len(ids),
+    }
 
 
 def verify_shift(db_path: Path, before: list[dict], signed_seconds: int) -> dict:
@@ -791,6 +909,7 @@ class AppState:
         self.lock = threading.Lock()
         # Serializes operations that write files (backup, apply).
         self.write_lock = threading.Lock()
+        self.quitting = False  # set once Quit holds write_lock for good
         self.allowed_hosts: set[str] = set(LOOPBACK_HOSTNAMES)
         self.session_token = secrets.token_hex(24)
         self.db_path: Path | None = None
@@ -830,6 +949,14 @@ class AppState:
                 except FileNotFoundError as exc:
                     self.sqlite_path = None
                     self.sqlite_error = str(exc)
+
+    def restorable_op(self, db_path: Path) -> dict | None:
+        """The last change, if it was a "set to current date" on this database."""
+        with self.lock:
+            op = self.last_op
+        if op and op["direction"] == "now" and same_db(op["db_path"], db_path):
+            return op
+        return None
 
     def get_status(self) -> dict:
         with self.lock:
@@ -873,9 +1000,9 @@ class AppState:
             "sqlite_error": sqlite_error,
             "plex_status": plex_status,
             "owner_warning": owner_warning,
-            "last_backup": last_backup,
+            "last_backup": last_backup if (last_backup and db_path and same_db(last_backup["db_path"], db_path)) else None,
             # Only offer Undo for a change made to the database currently configured.
-            "last_op": last_op if (last_op and db_path and same_db(last_op["db_path"], db_path)) else None,
+            "last_op": public_op(last_op) if (last_op and db_path and same_db(last_op["db_path"], db_path)) else None,
             "platform": platform.system(),
             "defaults": {
                 "item_limit": DEFAULT_ITEM_LIMIT,
@@ -886,7 +1013,17 @@ class AppState:
 
 
 def parse_shift_params(payload: dict) -> tuple[int, str, int]:
-    """Validates shift_days and direction, returning (shift_days, direction, signed_seconds)."""
+    """
+    Validates shift_days and direction, returning (shift_days, direction,
+    signed_seconds). "now" (set to the current date) and "restore" (undo of
+    "now") use no day count, so both numbers are 0.
+    """
+    direction = str(payload.get("direction", "back")).strip().lower()
+    if direction in ("now", "restore"):
+        return 0, direction, 0
+    if direction not in ("back", "forward"):
+        raise ValueError("Direction must be 'back', 'forward', 'now' or 'restore'.")
+
     raw_days = payload.get("shift_days", DEFAULT_BACKDATE_DAYS)
     try:
         shift_days = int(raw_days)
@@ -895,10 +1032,6 @@ def parse_shift_params(payload: dict) -> tuple[int, str, int]:
 
     if shift_days < 1 or shift_days > MAX_SHIFT_DAYS:
         raise ValueError(f"Shift days must be between 1 and {MAX_SHIFT_DAYS}.")
-
-    direction = str(payload.get("direction", "back")).strip().lower()
-    if direction not in ("back", "forward"):
-        raise ValueError("Direction must be 'back' or 'forward'.")
 
     signed_seconds = shift_days * SECONDS_PER_DAY
     if direction == "forward":
@@ -921,6 +1054,22 @@ def parse_item_ids(payload: dict) -> list[int]:
             seen.add(val)
             clean.append(val)
     return clean
+
+
+def is_for_other_db(payload: dict, db_path: Path) -> bool:
+    """
+    True if the page built this request from a different database than the one
+    now configured. Item IDs overlap between databases, so acting on it would
+    change unrelated items.
+    """
+    expected = payload.get("db_path")
+    return expected is not None and not same_db(str(expected), db_path)
+
+
+OTHER_DB_ERROR = (
+    "The database was switched since this list was loaded. Nothing was changed. "
+    "Click Refresh and select the items again."
+)
 
 
 def make_handler(state: AppState):
@@ -1138,9 +1287,24 @@ def make_handler(state: AppState):
                     )
                     return
 
+                if is_for_other_db(payload, db_path):
+                    self._send_json(HTTPStatus.CONFLICT, {"error": OTHER_DB_ERROR})
+                    return
+
+                originals: dict = {}
+                if direction == "restore":
+                    op = state.restorable_op(db_path)
+                    if op is None:
+                        self._send_json(HTTPStatus.CONFLICT, {"error": "There is no saved \"set to current date\" change to undo for this database."})
+                        return
+                    item_ids = op["item_ids"]
+                    originals = dict(op["originals"])
+                now = int(time.time())
+
                 try:
                     items = fetch_items_by_ids(db_path, item_ids)
                     descendants = count_descendants(db_path, [i["id"] for i in items])
+                    date_error = None if direction == "restore" else unsupported_dates_error(db_path, item_ids)
                 except sqlite3.Error as exc:
                     self._send_json(
                         HTTPStatus.INTERNAL_SERVER_ERROR,
@@ -1148,8 +1312,18 @@ def make_handler(state: AppState):
                     )
                     return
 
+                if date_error:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": date_error})
+                    return
+
                 for item in items:
                     ts = item["added_at"]
+                    if direction in ("now", "restore"):
+                        new_ts = now if direction == "now" else originals.get(item["id"])
+                        item["new_added_at"] = new_ts
+                        item["new_added_at_fmt"] = format_date(new_ts)
+                        item["new_newest_added_at_fmt"] = format_date(new_ts)
+                        continue
                     if ts is not None:
                         new_ts = ts - signed_seconds
                         item["new_added_at"] = new_ts
@@ -1200,6 +1374,9 @@ def make_handler(state: AppState):
                         {"error": "Database file not found."},
                     )
                     return
+                if is_for_other_db(payload, db_path):
+                    self._send_json(HTTPStatus.CONFLICT, {"error": OTHER_DB_ERROR})
+                    return
                 if not sqlite_path or not sqlite_path.is_file():
                     self._send_json(
                         HTTPStatus.BAD_REQUEST,
@@ -1240,6 +1417,15 @@ def make_handler(state: AppState):
                 return
 
             if path == "/api/shutdown":
+                # Exiting mid-write would let Plex SQLite finish with no undo
+                # info saved. The lock is kept, so nothing new can start either.
+                if not state.write_lock.acquire(blocking=False):
+                    self._send_json(
+                        HTTPStatus.CONFLICT,
+                        {"error": "A backup or write is still running. Quit again once it has finished."},
+                    )
+                    return
+                state.quitting = True
                 self._send_json(HTTPStatus.OK, {"status": "shutting_down"})
                 if state.server is not None:
                     threading.Thread(target=state.server.shutdown, daemon=True).start()
@@ -1256,9 +1442,19 @@ def make_handler(state: AppState):
             direction: str,
             signed_seconds: int,
         ) -> None:
-            """Runs the shift and verifies it. Caller must hold state.write_lock."""
+            """Runs the change and verifies it. Caller must hold state.write_lock."""
+            restoring = None
+            if direction == "restore":
+                restoring = state.restorable_op(db_path)
+                if restoring is None:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": "There is no saved \"set to current date\" change to undo for this database."})
+                    return
+                item_ids = restoring["item_ids"]
+
             try:
                 before = fetch_items_by_ids(db_path, item_ids)
+                dates_before = read_tree_dates(db_path, item_ids) if signed_seconds == 0 else {}
+                date_error = None if restoring else unsupported_dates_error(db_path, item_ids)
             except sqlite3.Error as exc:
                 self._send_json(
                     HTTPStatus.INTERNAL_SERVER_ERROR,
@@ -1266,9 +1462,14 @@ def make_handler(state: AppState):
                 )
                 return
 
+            if date_error:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": date_error})
+                return
+
             found = {a["id"] for a in before}
             missing = [i for i in item_ids if i not in found]
-            if missing:
+            # Undo must still work for the rest if Plex has since removed an item.
+            if missing and not restoring:
                 shown = ", ".join(str(i) for i in missing[:10])
                 more = f" and {len(missing) - 10} more" if len(missing) > 10 else ""
                 self._send_json(
@@ -1280,18 +1481,84 @@ def make_handler(state: AppState):
                 )
                 return
 
+            record = {
+                "db_path": str(db_path),
+                "item_ids": item_ids,
+                "item_count": len(item_ids),
+                "shift_days": shift_days,
+                "direction": direction,
+                "applied_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            last_op_error = None
+            with state.lock:
+                previous_op = state.last_op
+
+            def remember(op: dict | None) -> None:
+                nonlocal last_op_error
+                with state.lock:
+                    state.last_op = op
+                try:
+                    if op is None:
+                        clear_last_op()
+                    else:
+                        save_last_op(op)
+                    last_op_error = None
+                except OSError as exc:
+                    last_op_error = f"Could not update undo info in {LAST_OP_PATH}: {exc}"
+
+            if direction == "now":
+                set_to = int(time.time())
+                record["set_to"] = set_to
+                record["originals"] = list(dates_before.items())
+                wanted = dict.fromkeys(dates_before, set_to)
+                # Saved BEFORE writing: once the write lands, this is the only
+                # record of the old dates, even if the app dies right after.
+                remember(record)
+                if last_op_error:
+                    with state.lock:
+                        state.last_op = previous_op
+                    self._send_json(
+                        HTTPStatus.INTERNAL_SERVER_ERROR,
+                        {
+                            "error": f"{last_op_error}. The original dates could not be saved, "
+                            "so this could not have been undone. Nothing was changed."
+                        },
+                    )
+                    return
+                run = lambda: apply_set_date(sqlite_path, db_path, item_ids, set_to)
+            elif restoring:
+                wanted = dict(restoring["originals"])
+                run = lambda: apply_restore(sqlite_path, db_path, wanted, restoring["set_to"])
+            else:
+                wanted = {}
+                run = lambda: apply_shift(sqlite_path, db_path, item_ids, signed_seconds)
+
+            def verify() -> dict:
+                if signed_seconds == 0:
+                    return verify_dates(db_path, item_ids, dates_before, wanted)
+                return verify_shift(db_path, before, signed_seconds)
+
             try:
-                result = apply_shift(sqlite_path, db_path, item_ids, signed_seconds)
+                result = run()
             except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
                 # Re-read to tell the user what actually happened instead of guessing.
                 try:
-                    check = verify_shift(db_path, before, signed_seconds)
-                    if check["shifted"] == 0 and check["other"] == 0:
+                    if signed_seconds == 0:
+                        changed = sum(
+                            1 for i, ts in read_tree_dates(db_path, item_ids).items()
+                            if ts != dates_before.get(i)
+                        )
+                    else:
+                        check = verify()
+                        changed = check["shifted"] + check["other"]
+                    if changed == 0:
                         note = "Re-check of the database confirms nothing was changed."
+                        if direction == "now":
+                            remember(previous_op)
                     else:
                         note = (
-                            f"WARNING: re-check shows {check['shifted'] + check['other']} "
-                            f"item(s) WERE changed. Inspect the database or restore your backup."
+                            f"WARNING: re-check shows {changed} date(s) WERE changed. "
+                            "Inspect the database or restore your backup."
                         )
                 except sqlite3.Error as verify_exc:
                     note = (
@@ -1302,33 +1569,24 @@ def make_handler(state: AppState):
                 return
 
             try:
-                check = verify_shift(db_path, before, signed_seconds)
+                check = verify()
                 verified = check["ok"]
             except sqlite3.Error:
                 check = None
                 verified = None
 
-            record = {
-                "db_path": str(db_path),
-                "item_ids": item_ids,
-                "item_count": len(item_ids),
-                "shift_days": shift_days,
-                "direction": direction,
-                "rows_changed": result["rows_changed"],
-                "applied_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            }
-            with state.lock:
-                state.last_op = record
-            try:
-                save_last_op(record)
-                last_op_error = None
-            except OSError as exc:
-                last_op_error = f"Could not save undo info to {LAST_OP_PATH}: {exc}"
+            record["rows_changed"] = result["rows_changed"]
+            if restoring:
+                # Keep the saved dates unless every one is confirmed back in place.
+                if verified:
+                    remember(None)
+            else:
+                remember(record)
 
             self._send_json(
                 HTTPStatus.OK,
                 {
-                    **record,
+                    **public_op(record),
                     "warning": result["warning"],
                     "verified": verified,
                     "verify": check,
@@ -2168,13 +2426,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   </div>
   <div class="action-controls">
     <label class="inline-control">
-      Direction
+      Action
       <select class="select" id="selectDirection">
         <option value="back" selected>Backdate (-)</option>
         <option value="forward">Shift forward (+)</option>
+        <option value="now">Set to current date</option>
       </select>
     </label>
-    <label class="inline-control">
+    <label class="inline-control" id="amountControl">
       Amount
       <select class="select" id="selectShiftPreset">
         <option value="30">30 days</option>
@@ -2251,7 +2510,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     lastClickedIndex: null,
     pendingApply: null,
     lastOp: null,
-    lastOpChecked: false,
+    dbPath: null, // database the list, selection and Undo below belong to
   };
 
   const $ = (id) => document.getElementById(id);
@@ -2306,7 +2565,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     let data = {};
     try { data = await res.json(); } catch (_) {}
     if (!res.ok) {
-      throw new Error(data.error || `Request failed (${res.status})`);
+      throw Object.assign(new Error(data.error || `Request failed (${res.status})`), { status: res.status });
     }
     return data;
   }
@@ -2314,6 +2573,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   function getShiftSpec() {
     const preset = $("selectShiftPreset").value;
     const direction = $("selectDirection").value;
+    if (direction === "now") return { shift_days: 0, direction, valid: true, error: "" };
     if (preset !== "custom") {
       return { shift_days: parseInt(preset, 10), direction, valid: true, error: "" };
     }
@@ -2328,6 +2588,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       };
     }
     return { shift_days: days, direction, valid: true, error: "" };
+  }
+
+  // What a change did, e.g. "backdated 2 items by 30 days".
+  function describeOp(op, n) {
+    const items = plural(n, "item");
+    if (op.direction === "now") return `set ${items} to the current date`;
+    if (op.direction === "restore") return `put back the original dates of ${items}`;
+    return `${op.direction === "back" ? "backdated" : "shifted forward"} ${items} by ${plural(op.shift_days, "day")}`;
+  }
+
+  function updateAmountControls() {
+    const now = $("selectDirection").value === "now";
+    $("amountControl").classList.toggle("hidden", now);
+    $("inputCustomDays").classList.toggle("hidden", now || $("selectShiftPreset").value !== "custom");
   }
 
   function updateReviewButton() {
@@ -2445,6 +2719,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (st.last_backup) {
       $("modalBackupStatus").textContent = `Backed up at ${st.last_backup.created_at}`;
       $("modalBackupStatus").title = st.last_backup.backup_path;
+    } else {
+      $("modalBackupStatus").textContent = "";
+      $("modalBackupStatus").title = "";
     }
   }
 
@@ -2478,8 +2755,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     } else {
       tbody.innerHTML = chunk.map((a, idx) => {
         const checked = state.selectedIds.has(a.id);
-        const targetHtml = checked && a.added_at != null && deltaSec != null
-          ? `<span class="target-preview">&rarr; ${escapeHtml(formatEpoch(a.added_at + deltaSec))}</span>`
+        const target = shiftSpec.direction === "now"
+          ? Math.floor(Date.now() / 1000)
+          : (a.added_at != null && deltaSec != null ? a.added_at + deltaSec : null);
+        const targetHtml = checked && target != null
+          ? `<span class="target-preview">&rarr; ${escapeHtml(formatEpoch(target))}</span>`
           : "";
         const newestHtml = a.newest_added_at_fmt
           ? `<span class="newest-note" title="Newest ${a.type === "show" ? "season/episode" : "track"} inside">newest inside: ${escapeHtml(a.newest_added_at_fmt)}</span>`
@@ -2538,10 +2818,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   function showRestoredLastOp(op) {
     state.lastOp = op;
-    const dirText = op.direction === "back" ? "backdated" : "shifted forward";
     const n = op.item_count ?? op.item_ids.length;
     $("bannerResultText").textContent =
-      `Last change (${op.applied_at}): ${dirText} ${plural(n, "item")} by ${op.shift_days} days. You can still undo it.`;
+      `Last change (${op.applied_at}): ${describeOp(op, n)}. You can still undo it.`;
     $("bannerResult").className = "banner ok";
     $("btnUndoLast").classList.remove("hidden");
   }
@@ -2550,9 +2829,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     try {
       state.status = await api("/api/status");
       renderStatus();
-      if (!state.lastOpChecked) {
-        // First load only: offer Undo for a change made in an earlier session.
-        state.lastOpChecked = true;
+      if (state.dbPath !== state.status.db_path) {
+        // First load, or the database was switched. Item IDs overlap between
+        // databases, so nothing picked in the old one may carry over.
+        state.dbPath = state.status.db_path;
+        state.selectedIds.clear();
+        state.selectedOnly = false;
+        state.lastClickedIndex = null;
+        state.lastOp = null;
+        state.items = [];
+        closeModal();
+        $("bannerResult").classList.add("hidden");
+        // Offer Undo for a change made to this database earlier.
         if (state.status.last_op) showRestoredLastOp(state.status.last_op);
       }
     } catch (err) {
@@ -2621,6 +2909,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       return;
     }
 
+    const dbPath = spec.db_path || state.dbPath;
     $("btnReview").disabled = true;
     try {
       const preview = await api("/api/preview", {
@@ -2629,18 +2918,28 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           item_ids: ids,
           shift_days: spec.shift_days,
           direction: spec.direction,
+          db_path: dbPath,
         }),
       });
       state.pendingApply = {
         item_ids: preview.items.map((a) => a.id),
         shift_days: preview.shift_days,
         direction: preview.direction,
+        db_path: dbPath,
       };
 
-      const verb = preview.direction === "back" ? "backdate" : "shift forward";
-      const daysLabel = preview.shift_days === 365 ? "1 year (365 days)" : `${preview.shift_days} day${preview.shift_days === 1 ? "" : "s"}`;
-      $("modalSummaryText").innerHTML =
-        `You are about to <strong>${verb}</strong> <strong>${plural(preview.items.length, "item")}</strong> by <strong>${daysLabel}</strong> (each relative to its current <code>added_at</code> timestamp):`;
+      const count = `<strong>${plural(preview.items.length, "item")}</strong>`;
+      if (preview.direction === "now") {
+        $("modalSummaryText").innerHTML =
+          `You are about to set ${count} to <strong>the current date and time</strong>, so ${preview.items.length === 1 ? "it counts" : "they count"} as just added:`;
+      } else if (preview.direction === "restore") {
+        $("modalSummaryText").innerHTML = `You are about to <strong>put back the original dates</strong> of ${count}:`;
+      } else {
+        const verb = preview.direction === "back" ? "backdate" : "shift forward";
+        const daysLabel = preview.shift_days === 365 ? "1 year (365 days)" : plural(preview.shift_days, "day");
+        $("modalSummaryText").innerHTML =
+          `You are about to <strong>${verb}</strong> ${count} by <strong>${daysLabel}</strong> (each relative to its current <code>added_at</code> timestamp):`;
+      }
 
       $("previewList").innerHTML = preview.items.map((a) => `
         <div class="preview-item">
@@ -2651,7 +2950,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       $("descendantNote").textContent =
         preview.descendant_count
-          ? `Everything inside moves by the same amount: ${describeDescendants(preview.descendants_by_type)}, all in a single Plex SQLite transaction.`
+          ? `${{ now: "Everything inside gets the same date", restore: "Everything inside gets its own original date back" }[preview.direction] || "Everything inside moves by the same amount"}: ${describeDescendants(preview.descendants_by_type)}, all in a single Plex SQLite transaction.`
           : "Nothing is nested inside the selected item" + (preview.items.length === 1 ? "" : "s") + "; only " + (preview.items.length === 1 ? "its" : "their") + " own date changes.";
 
       const ps = preview.plex_status || {};
@@ -2694,6 +2993,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           item_ids: state.pendingApply.item_ids,
           shift_days: state.pendingApply.shift_days,
           direction: state.pendingApply.direction,
+          db_path: state.pendingApply.db_path,
           confirmed_stopped: true,
           force_running: $("checkForceRunning").checked,
         }),
@@ -2706,22 +3006,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const rowText = res.rows_changed >= 0
         ? `${res.rows_changed.toLocaleString()} database row${res.rows_changed === 1 ? "" : "s"} modified`
         : "Update committed";
-      const dirText = res.direction === "back" ? "backdated" : "shifted forward";
       let verifyText;
       if (res.verified === true) {
         verifyText = " Verified by re-reading the database.";
       } else if (res.verified === false) {
         const v = res.verify || {};
-        verifyText = ` WARNING: re-check found only ${v.shifted} of ${v.expected} items shifted as expected. Inspect the database or restore your backup.`;
+        verifyText = ` WARNING: re-check found only ${v.shifted} of ${v.expected} dates changed as expected. Inspect the database or restore your backup.`;
       } else {
         verifyText = " (Could not re-read the database to verify; check manually.)";
       }
       if (res.warning) verifyText += ` Plex SQLite warning: ${res.warning}`;
       if (res.last_op_error) verifyText += ` (${res.last_op_error}; Undo will only work until you reload.)`;
       $("bannerResultText").textContent =
-        `${res.verified === false ? "Committed with problems." : "Success!"} ${rowText} across ${plural(res.item_count, "item")} (${dirText} by ${res.shift_days} days).${verifyText}`;
+        `${res.verified === false ? "Committed with problems." : "Success!"} ${rowText} (${describeOp(res, res.item_count)}).${verifyText}`;
       $("bannerResult").className = "banner " + (res.verified === true && !res.warning ? "ok" : "warn");
-      $("btnUndoLast").classList.remove("hidden");
+      // A completed restore has nothing left to undo; a partial one can be retried.
+      if (res.direction === "restore") state.lastOp = res.verified ? null : { ...res, direction: "now" };
+      $("btnUndoLast").classList.toggle("hidden", !state.lastOp);
       toast(`Updated ${res.rows_changed >= 0 ? res.rows_changed + " rows" : "database"} successfully.`, "ok");
       await loadAll();
     } catch (err) {
@@ -2811,10 +3112,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     renderTable();
   });
 
-  $("selectDirection").addEventListener("change", renderTable);
+  $("selectDirection").addEventListener("change", () => {
+    updateAmountControls();
+    renderTable();
+  });
   $("selectShiftPreset").addEventListener("change", (e) => {
     const custom = e.target.value === "custom";
-    $("inputCustomDays").classList.toggle("hidden", !custom);
+    updateAmountControls();
     if (custom) $("inputCustomDays").focus();
     renderTable();
   });
@@ -2871,7 +3175,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     openReviewModal({
       item_ids: state.lastOp.item_ids,
       shift_days: state.lastOp.shift_days,
-      direction: state.lastOp.direction === "back" ? "forward" : "back",
+      db_path: state.lastOp.db_path,
+      direction: { back: "forward", forward: "back", now: "restore" }[state.lastOp.direction],
     });
   });
   $("btnDismissResult").addEventListener("click", () => $("bannerResult").classList.add("hidden"));
@@ -2889,7 +3194,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   $("btnQuit").addEventListener("click", async () => {
     try {
       await api("/api/shutdown", { method: "POST", body: "{}" });
-    } catch (_) {}
+    } catch (err) {
+      // An answer from the server means it refused and is still running.
+      if (err.status) {
+        toast(err.message, "err");
+        return;
+      }
+    }
     document.body.innerHTML = `<div style="min-height:100vh;display:grid;place-items:center;padding:24px;text-align:center;">
       <div>
         <h2 style="margin:0 0 8px;">Plex Recently Added Backdater Stopped</h2>
@@ -2968,6 +3279,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Do not automatically open the default web browser",
     )
     return parser.parse_args(argv)
+
+
+def wait_for_writes(state: AppState) -> None:
+    """Blocks until no backup or write is running, then keeps new ones out."""
+    if state.quitting or state.write_lock.acquire(blocking=False):
+        return
+    print("Waiting for the running backup or write to finish (Ctrl+C again to quit anyway)...", flush=True)
+    # Short waits, because Windows cannot interrupt a blocked acquire().
+    while not state.write_lock.acquire(timeout=0.5):
+        pass
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -3076,6 +3397,10 @@ def main(argv: list[str] | None = None) -> int:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nShutting down...")
+        try:
+            wait_for_writes(state)
+        except KeyboardInterrupt:
+            print("Quit without waiting. Check the last change or backup before relying on it.")
     finally:
         server.server_close()
     return 0
